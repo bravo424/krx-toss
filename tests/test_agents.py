@@ -6,6 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from krx_toss.agents.handoff import enqueue_qa, enqueue_research, is_pending, path_is_forbidden, read_json
+from krx_toss.agents.orchestrator import _prompt_up_to_date
 from krx_toss.agents.pnl_brief import build_pnl_brief, brief_markdown, should_run_pnl_today, write_pnl_brief
 from krx_toss.agents.alerts_text import agent_commenced, agent_completed, tick_summary
 from krx_toss.agents.runner import AgentRunResult, auto_backends
@@ -57,6 +58,15 @@ def test_pnl_brief_and_research_queue(tmp_path: Path) -> None:
     assert "Realized today" in brief_markdown(brief)
     assert is_pending(settings.root / "data" / "agents" / "queue" / "research_request.json")
     assert not should_run_pnl_today(settings, session_date=now.date())
+
+
+def test_prompt_up_to_date_skips_rewrite(tmp_path: Path) -> None:
+    enqueue_research(tmp_path, reason="test", brief_path="data/agents/pnl_brief.json")
+    prompts = tmp_path / "data" / "agents" / "prompts"
+    prompts.mkdir(parents=True)
+    prompt = prompts / "strategy-researcher.txt"
+    prompt.write_text("ready\n", encoding="utf-8")
+    assert _prompt_up_to_date(tmp_path, "strategy-researcher")
 
 
 def test_enqueue_qa(tmp_path: Path) -> None:

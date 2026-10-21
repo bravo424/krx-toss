@@ -33,6 +33,36 @@ RESEARCH_INTERVAL_SECONDS = 6 * 3600  # documented cadence; queue-driven, not a 
 DEFAULT_SLEEP_SECONDS = 60
 
 
+def _prompt_path(root: Path, role: str) -> Path:
+    return root / "data" / "agents" / "prompts" / f"{role}.txt"
+
+
+def _prompt_up_to_date(root: Path, role: str) -> bool:
+    """When invoke_llm=False, avoid rewriting prompts every tick (token burn)."""
+    out = _prompt_path(root, role)
+    if not out.exists():
+        return False
+    prompt_mtime = out.stat().st_mtime
+    if role == "strategy-researcher":
+        q = queue_path(root, "research_request.json")
+        return q.exists() and prompt_mtime >= q.stat().st_mtime
+    if role == "qa":
+        q = queue_path(root, "qa_request.json")
+        return q.exists() and prompt_mtime >= q.stat().st_mtime
+    if role == "pnl-analysis":
+        brief = agents_root(root) / "pnl_brief.json"
+        return brief.exists() and prompt_mtime >= brief.stat().st_mtime
+    if role == "trading-agent":
+        stamps = [p.stat().st_mtime for p in (agents_root(root) / "queue").glob("*.json")]
+        brief = agents_root(root) / "pnl_brief.json"
+        if brief.exists():
+            stamps.append(brief.stat().st_mtime)
+        if not stamps:
+            return False
+        return prompt_mtime >= max(stamps)
+    return False
+
+
 def _open_today(client: TossClient | None, now: datetime) -> bool:
     if client is None:
         return now.weekday() < 5
@@ -77,7 +107,9 @@ def run_agents_once(
 
     def _run(role: str, prompt: str) -> str:
         if not invoke_llm:
-            out = root / "data" / "agents" / "prompts" / f"{role}.txt"
+            if _prompt_up_to_date(root, role):
+                return "skipped"
+            out = _prompt_path(root, role)
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(prompt + "\n", encoding="utf-8")
             append_run_log(root, {"role": role, "status": "written", "backend": "file"})
@@ -164,7 +196,8 @@ def run_agents_once(
             )
         # Skip empty LLM ticks (weekend / idle): only when forced, promote needs
         # human ack, or PNL/research/QA already ran this pass.
-        need_trading = force_role == "trading" or promote_needs_ack or bool(results)
+        actionable = any(v not in ("skipped",) for v in results.values())
+        need_trading = force_role == "trading" or promote_needs_ack or actionable
         if need_trading and (force_role == "trading" or invoke_llm):
             results["trading-agent"] = _run("trading-agent", trading_prompt(root=root))
 
