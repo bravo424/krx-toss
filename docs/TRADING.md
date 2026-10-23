@@ -108,6 +108,7 @@ Applied only to the watchlist. Accepted names are sorted by foreign + institutio
 | `reversal_kospi_1d` | `0.0` | If `reversal_always` is false, require KOSPI 1-day return ≤ this. |
 | `reversal_min_1d` | `-0.015` | Name must have fallen at least this much that day. |
 | `reversal_max_1d` | `-0.15` | Skip names that crashed harder than this (halt / gap risk). |
+| `reversal_require_positive_flow` | `false` | If true, dip-bounce names need foreign **or** institution net buying over `flow_lookback_sessions` (momentum-style gate; does not affect `require_both_flows`). |
 
 #### Entry — when and how LIMIT buys are sent
 

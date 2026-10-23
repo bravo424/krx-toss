@@ -127,6 +127,19 @@ def test_reversal_accepts_dip_even_when_flow_is_selling():
     assert signal.ret_1d is not None and signal.ret_1d <= Decimal("-0.04")
 
 
+def test_reversal_rejects_both_flows_negative_when_gated():
+    start = date(2026, 1, 1)
+    candles = make_candles(start, 30, drift=Decimal("40"))
+    candles[-1].close = candles[-2].close * Decimal("0.95")
+    flow = make_flow(start, 30, foreign=-1000, institution=-500)
+    credit = make_credit(start, 30)
+    params = {**PARAMS, "reversal_require_positive_flow": True}
+    _, reason = evaluate_reversal_symbol(
+        symbol="005930", market="KOSPI", candles=candles, flow=flow, credit=credit, params=params
+    )
+    assert reason == "no_smart_flow"
+
+
 def test_reversal_rejects_shallow_dip():
     start = date(2026, 1, 1)
     candles = make_candles(start, 30, drift=Decimal("40"))

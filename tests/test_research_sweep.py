@@ -26,13 +26,15 @@ def test_build_sweep_variants_includes_baseline_and_require_both_flows():
         "suggested_param_sweeps": [
             {"section": "signal", "key": "max_3d_return", "range": [0.13, 0.20]},
             {"section": "exit", "key": "stop_loss", "range": [0.03, 0.05]},
-        ]
+        ],
+        "research_hypotheses": ["Dip path: require positive flow on dip_reversal"],
     }
     variants = build_sweep_variants(base, brief)
     labels = [v["label"] for v in variants]
     assert labels[0] == "baseline"
     assert any("require_both_flows=True" in label for label in labels)
     assert any("max_3d_return" in label for label in labels)
+    assert any("reversal_require_positive_flow=True" in label for label in labels)
 
 
 def test_pick_alpha_candidate_requires_margin_and_trades():

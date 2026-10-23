@@ -129,8 +129,12 @@ def evaluate_reversal_symbol(
     ma = sma(closes, ma_window) or closes[-1]
     r20 = period_return(closes, ma_window) or Decimal("0")
     r3 = period_return(closes, 3) or r1
-    fnet = net_flow_sum(flow, int(params.get("flow_lookback_sessions", 3)), "foreign_net") or Decimal("0")
-    inet = net_flow_sum(flow, int(params.get("flow_lookback_sessions", 3)), "institution_net") or Decimal("0")
+    flow_n = int(params.get("flow_lookback_sessions", 3))
+    fnet = net_flow_sum(flow, flow_n, "foreign_net") or Decimal("0")
+    inet = net_flow_sum(flow, flow_n, "institution_net") or Decimal("0")
+    if bool(params.get("reversal_require_positive_flow", False)):
+        if fnet <= 0 and inet <= 0:
+            return None, "no_smart_flow"
     return (
         Signal(
             symbol=symbol,

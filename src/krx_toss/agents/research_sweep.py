@@ -119,6 +119,17 @@ def build_sweep_variants(base_strategy: dict[str, Any], brief: dict[str, Any]) -
                 "patch": {"signal": {"require_both_flows": alt}},
             }
         )
+    hypotheses = brief.get("research_hypotheses") or []
+    dip_flow_hypothesis = any(
+        "dip" in str(h).lower() and "flow" in str(h).lower() for h in hypotheses
+    )
+    if dip_flow_hypothesis and not bool(signal.get("reversal_require_positive_flow", False)):
+        variants.append(
+            {
+                "label": "signal.reversal_require_positive_flow=True",
+                "patch": {"signal": {"reversal_require_positive_flow": True}},
+            }
+        )
     return variants
 
 
@@ -159,6 +170,15 @@ def signal_snapshot_analysis(signals_path: Path, strategy: dict[str, Any]) -> di
             for row in momentum
             if float(row.get("ret_3d") or 0) > thr
         )
+    dip_both_negative: list[str] = []
+    for row in dip:
+        try:
+            fnet = float(row.get("foreign_net") or 0)
+            inet = float(row.get("institution_net") or 0)
+        except (TypeError, ValueError):
+            continue
+        if fnet <= 0 and inet <= 0:
+            dip_both_negative.append(str(row.get("symbol") or ""))
     return {
         "accepted_total": len(accepted),
         "momentum_accepted": len(momentum),
@@ -167,6 +187,9 @@ def signal_snapshot_analysis(signals_path: Path, strategy: dict[str, Any]) -> di
         "overextended_3d_rejected": sum(1 for reason in rejected.values() if reason == "overextended_3d"),
         "momentum_above_max_3d_current": len(overextended_accepted),
         "momentum_would_drop_if_max_3d": tighten_counts,
+        "dip_both_flows_negative": len(dip_both_negative),
+        "dip_both_flows_negative_symbols": [s for s in dip_both_negative if s][:30],
+        "dip_would_drop_if_reversal_require_positive_flow": len(dip_both_negative),
     }
 
 
