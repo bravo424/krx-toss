@@ -97,3 +97,7 @@ pytest
   pip install -e ".[agents]"
   $env:CURSOR_API_KEY="cursor_..."
   krx-toss agents --once
+
+## Rust rebuild
+
+`rust/` holds the new research core: KRX history, backtests and the evidence gate. It cannot send orders. Start with [rust/README.md](rust/README.md).

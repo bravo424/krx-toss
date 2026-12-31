@@ -1,0 +1,19 @@
+[package]
+name = "sra-krx"
+version = "0.1.0"
+edition = "2021"
+description = "KRX research and validation core. Contains no order-sending code."
+
+[lib]
+name = "sra_krx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sra"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
