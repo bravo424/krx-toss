@@ -48,6 +48,24 @@ How far back Toss keeps flow is not documented; `check` shows what arrived.
 .\target\release\sra holdout  --signal ...             # only after `backtest` passes, and only once
 ```
 
+## Profit report
+
+```powershell
+.\target\release\sra pnl --db ..\data\blotter.sqlite
+ii data\pnl\report.html
+```
+
+It rebuilds every trade from the bot's fills instead of trusting the bot's totals: practice trades are removed, and
+share mergers booked as sales are repaired. These figures are estimates, because the bot does not record real fees or
+the real price of stop and target sales. For the real ones, fetch them from Toss first (read-only), then run `pnl` again:
+
+```powershell
+.\target\release\sra fetch-trades --creds ..\config\creds.csv --from 20260801
+```
+
+That also compares the records with your actual holdings. The report stays on this PC; `data\` is ignored by git.
+Toss lists every order on the account, so trades you made yourself in the app are included.
+
 ## How an idea is judged
 
 - The last 30% of history is locked. `holdout` opens it once per strategy.
