@@ -79,6 +79,17 @@ Account limits are fixed in `src/risk.rs`:
 
 `sra paper-cash --amount N` adds money without counting it as profit.
 
+## Alerts and e-mail reports
+
+1. Copy `notify.example.txt` to `config\notify.txt` and fill it in. Gmail needs an app password, not your normal one.
+2. `.\target\release\sra notify-test` sends one test alert and one test e-mail.
+3. `powershell -ExecutionPolicy Bypass -File register-reports.ps1` schedules the reports for 15:45 KST on weekdays.
+
+Telegram carries what needs attention now: opening trades, sales, limits being hit, missing prices. E-mail carries the
+daily report, plus the weekly and monthly ones after the last session of the week or month. Those two add the research
+record and a fixed checklist for going live. Copies are kept in `data\mail`. If the PC is off, nothing is sent, so a
+missing daily report is itself a warning.
+
 ## Profit report
 
 ```powershell
