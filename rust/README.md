@@ -48,6 +48,14 @@ How far back Toss keeps flow is not documented; `check` shows what arrived.
 .\target\release\sra holdout  --signal ...             # only after `backtest` passes, and only once
 ```
 
+## Everyday use
+
+```powershell
+powershell -ExecutionPolicy Bypass -File update.ps1
+```
+
+Gets the latest code, rebuilds, downloads new Toss trades (and KRX prices once `config\krx_key.txt` exists), then opens the report.
+
 ## Profit report
 
 ```powershell
@@ -63,7 +71,8 @@ the real price of stop and target sales. For the real ones, fetch them from Toss
 .\target\release\sra fetch-trades --creds ..\config\creds.csv --from 20260801
 ```
 
-That also compares the records with your actual holdings. The report stays on this PC; `data\` is ignored by git.
+That also compares the records with your actual holdings. If any of the bot's purchases are missing
+from the download, the report says so and falls back to the estimate. The report stays on this PC; `data\` is ignored by git.
 Toss lists every order on the account, so trades you made yourself in the app are included.
 
 ## How an idea is judged
