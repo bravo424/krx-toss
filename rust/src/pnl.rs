@@ -4,7 +4,7 @@ use crate::json;
 use crate::market::Costs;
 use crate::sqlite::{Db, Row};
 use crate::{date, Res};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -89,6 +89,18 @@ pub struct Blotter {
     /// Realised profit as the bot recorded it.
     pub recorded: f64,
     pub positions: BTreeMap<String, i64>,
+    /// Real orders the bot marked as filled.
+    pub filled: Vec<BotOrder>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BotOrder { pub id: String, pub code: String, pub buy: bool, pub qty: i64, pub ts: i64 }
+
+/// Compare the bot's filled orders with the broker's. The bot confirms buys with the broker, so a buy
+/// that is absent means the download is incomplete. It never confirms its own sells, so with the buys
+/// all present, an absent sell means that sale did not happen.
+pub fn missing<'a>(filled: &'a [BotOrder], broker: &BTreeSet<String>) -> (Vec<&'a BotOrder>, Vec<&'a BotOrder>) {
+    filled.iter().filter(|o| !o.id.is_empty() && !broker.contains(&o.id)).partition(|o| o.buy)
 }
 
 pub fn read_blotter(path: &Path) -> Res<Blotter> {
@@ -98,8 +110,13 @@ pub fn read_blotter(path: &Path) -> Res<Blotter> {
     let when = |r: &Row, k: &str| parse_ts(r.get(k).map_or("", |v| v.text())).ok_or(format!("trade database: bad time in {k}"));
     let text = |r: &Row, k: &str| r.get(k).map_or("", |v| v.text()).to_string();
     let mut orders = vec![];
+    let mut filled = vec![];
     for r in db.table("orders")? {
         let x = json::parse(&text(&r, "extra")).unwrap_or(json::Json::Null);
+        if text(&r, "status") == "FILLED" && need(&r, "dry_run")? == 0.0 {
+            // Commas are stripped from ids in the saved broker file too.
+            filled.push(BotOrder { id: text(&r, "order_id").replace(',', ""), code: text(&r, "symbol"), buy: text(&r, "side") == "BUY", qty: need(&r, "quantity")? as i64, ts: when(&r, "created_at")? });
+        }
         orders.push(Order { code: text(&r, "symbol"), buy: text(&r, "side") == "BUY", qty: need(&r, "quantity")? as i64, px: need(&r, "price")?,
             ts: when(&r, "created_at")?, dry: need(&r, "dry_run")? != 0.0,
             levels: x.get("stop_price").num().zip(x.get("take_profit_price").num()) });
@@ -133,7 +150,7 @@ pub fn read_blotter(path: &Path) -> Res<Blotter> {
     }
     let recorded = db.table("pnl_days")?.iter().filter_map(|r| r["realized"].num()).sum();
     let positions = db.table("positions")?.iter().map(|r| Ok((text(r, "symbol"), need(r, "quantity")? as i64))).collect::<Res<_>>()?;
-    Ok(Blotter { fills, practice, recorded, positions })
+    Ok(Blotter { fills, practice, recorded, positions, filled })
 }
 
 /// A share merger shrinks the holding, and the bot booked the missing shares as sold. The giveaway:
@@ -208,15 +225,18 @@ pub fn build(fills: &[Fill], merges: &[Merge], c: &Costs) -> Book {
 
 /// Broker data saved by `fetch-trades`: `id,code,side,qty,price,cost,ts` and `code,name,qty,avg,last`.
 pub struct Holding { pub name: String, pub qty: i64, pub last: f64 }
-pub fn read_broker(dir: &Path) -> Res<Option<(Vec<Fill>, BTreeMap<String, Holding>)>> {
+pub struct Broker { pub fills: Vec<Fill>, pub ids: BTreeSet<String>, pub holdings: BTreeMap<String, Holding> }
+pub fn read_broker(dir: &Path) -> Res<Option<Broker>> {
     let (a, b) = (dir.join("toss_orders.csv"), dir.join("toss_holdings.csv"));
     if !a.exists() || !b.exists() { return Ok(None); }
     let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
     let bad = |l: &str| format!("broker file: bad row '{l}'");
     let mut fills = vec![];
+    let mut ids = BTreeSet::new();
     for l in read(&a)?.lines() {
         let c: Vec<&str> = l.split(',').collect();
         if c.len() != 7 { return Err(bad(l)); }
+        ids.insert(c[0].to_string());
         fills.push(Fill { code: c[1].into(), buy: c[2] == "BUY", qty: c[3].parse().map_err(|_| bad(l))?, px: c[4].parse().map_err(|_| bad(l))?,
             cost: c[5].parse().ok(), ts: c[6].parse().map_err(|_| bad(l))?, levels: None, by_bot: false });
     }
@@ -226,7 +246,7 @@ pub fn read_broker(dir: &Path) -> Res<Option<(Vec<Fill>, BTreeMap<String, Holdin
         if c.len() != 5 { return Err(bad(l)); }
         hold.insert(c[0].to_string(), Holding { name: c[1].into(), qty: c[2].parse().map_err(|_| bad(l))?, last: c[4].parse().map_err(|_| bad(l))? });
     }
-    Ok(Some((fills, hold)))
+    Ok(Some(Broker { fills, ids, holdings: hold }))
 }
 
 /// Copy the bot's stop/target onto broker fills, which do not carry them.
@@ -276,6 +296,13 @@ mod tests {
         assert_eq!(b.trades.len(), 1);
         assert!((b.trades[0].gross - (100.0 * 4600.0 - 500.0 * 1000.0)).abs() < 1e-6);
         assert!(b.open.is_empty() && b.unmatched.is_empty());
+    }
+    #[test]
+    fn missing_orders_are_split_by_side() {
+        let o = |id: &str, buy| BotOrder { id: id.into(), code: "A".into(), buy, qty: 1, ts: 0 };
+        let all = [o("1", true), o("2", true), o("3", false), o("4", false), o("", true)];
+        let (b, s) = missing(&all, &["1", "3"].map(String::from).into());
+        assert_eq!((b.len(), b[0].id.as_str(), s.len(), s[0].id.as_str()), (1, "2", 1, "4"));
     }
     #[test]
     fn ordinary_half_sale_is_left_alone() {

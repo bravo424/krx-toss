@@ -199,7 +199,21 @@ fn pnl_report(a: &Args) -> Res<()> {
     let merges: Vec<pnl::Merge> = found.iter().map(|m| m.1.clone()).collect();
     let bot_fills: Vec<pnl::Fill> = bot.fills.iter().enumerate().filter(|(i, _)| !found.iter().any(|m| m.0 == *i)).map(|x| x.1.clone()).collect();
     let (book, exact, holdings) = match broker {
-        Some((mut f, h)) => { pnl::borrow_levels(&mut f, &bot_fills); (pnl::build(&f, &merges, &Costs::Y2026), true, Some(h)) }
+        Some(mut b) => {
+            let (buys, sells) = pnl::missing(&bot.filled, &b.ids);
+            let list = |v: &[&pnl::BotOrder]| v.iter().take(12).map(|o| format!("{} ({} on {})", o.code, o.qty, date::iso(pnl::kst(o.ts).0))).collect::<Vec<_>>().join(", ");
+            if buys.is_empty() {
+                if !sells.is_empty() { add(false, format!("The bot recorded {} sale{} that Toss does not have, so the shares were not sold that way: {}{}.", sells.len(), if sells.len() == 1 { "" } else { "s" }, list(&sells), if sells.len() > 12 { ", and more" } else { "" })); }
+                pnl::borrow_levels(&mut b.fills, &bot_fills);
+                (pnl::build(&b.fills, &merges, &Costs::Y2026), true, Some(b.holdings))
+            } else {
+                // Part of a history gives a confident wrong total, so fall back to the estimate.
+                let first = bot.filled.iter().map(|o| o.ts).min().unwrap_or(0);
+                add(false, format!("The Toss order history is incomplete: {} of the bot's {} purchases are missing. This report uses the bot's records instead. Run fetch-trades again with --from {} or earlier.",
+                    buys.len(), bot.filled.iter().filter(|o| o.buy).count(), pnl::kst(first).0));
+                (pnl::build(&bot_fills, &merges, &Costs::Y2026), false, Some(b.holdings))
+            }
+        }
         None => (pnl::build(&bot_fills, &merges, &Costs::Y2026), false, None),
     };
     let net: f64 = book.trades.iter().map(|t| t.net()).sum();
@@ -224,6 +238,8 @@ fn pnl_report(a: &Args) -> Res<()> {
             if d.is_empty() { add(true, format!("Trade history matches your Toss holdings ({} stocks).", real.len())); } else { add(false, format!("Trade history and Toss holdings differ: {}.", d.join(", "))); }
             let d: Vec<String> = bot.positions.iter().filter(|(c, q)| real.get(*c) != Some(q)).map(|(c, q)| format!("{c} (bot {q}, Toss {})", real.get(c).unwrap_or(&0))).collect();
             if !d.is_empty() { add(false, format!("The bot's position list is out of date: {}.", d.join(", "))); }
+            let d: Vec<String> = h.iter().filter(|(c, _)| !bot.positions.contains_key(*c)).map(|(c, x)| format!("{} {c} ({} shares)", x.name, x.qty)).collect();
+            if !d.is_empty() { add(false, format!("You hold these, but the bot does not know it, so it has set no stop for them: {}.", d.join(", "))); }
         }
         None => {
             let d = compare(&bot.positions);

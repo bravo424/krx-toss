@@ -88,11 +88,17 @@ impl Toss {
 
         let mut rows: BTreeMap<String, String> = BTreeMap::new();
         // A partly filled order that is still open is only listed under OPEN.
-        for status in ["CLOSED", "OPEN"] {
+        // Toss returned only the first 30 days of a longer request, without saying so. Asking a week at
+        // a time stays clear of that limit.
+        let (start, end) = (date::to_days(from), date::to_days(date::today_kst()));
+        let mut asks: Vec<(&str, String)> = (start..=end).step_by(7)
+            .map(|d| ("CLOSED", format!("&from={}&to={}", date::iso(date::from_days(d)), date::iso(date::from_days((d + 6).min(end)))))).collect();
+        asks.push(("OPEN", String::new()));
+        for (status, span) in asks {
             let mut cursor: Option<String> = None;
             loop {
                 let c = cursor.as_ref().map(|c| format!("&cursor={}", encode(c))).unwrap_or_default();
-                let j = self.get(&format!("/api/v1/orders?status={status}&limit=100&from={}{c}", date::iso(from)))?;
+                let j = self.get(&format!("/api/v1/orders?status={status}&limit=100{span}{c}"))?;
                 let json::Json::Arr(orders) = j.get("orders") else { return Err("order history has no 'orders' list".into()) };
                 for o in orders {
                     let x = o.get("execution");
