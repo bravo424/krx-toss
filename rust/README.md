@@ -1,0 +1,78 @@
+# sra-krx
+
+Rust research core for trading Korean stocks with your own capital. It downloads history, tests ideas and
+decides whether one has earned a place in paper trading. **It cannot send orders**: no order code exists here.
+
+This is software, not investment advice.
+
+## Start (Windows PowerShell)
+
+Needs Rust (`rustup`) and nothing else. There are no third-party packages; downloads go through Windows' own `curl.exe`.
+
+```powershell
+cd rust
+cargo test --release      # about a minute
+cargo build --release
+.\target\release\sra demo # finds a planted edge, finds nothing in noise
+```
+
+### 1. Market data (KRX, free)
+
+1. Sign up at https://openapi.krx.co.kr and request a key (인증키 신청).
+2. Apply separately for each service (API 이용신청): **유가증권 일별매매정보** and **코스닥 일별매매정보**. The key alone returns 401.
+3. Save the key in `config\krx_key.txt`. `config\` and `data\` are ignored by git.
+
+```powershell
+.\target\release\sra fetch-krx --key-file config\krx_key.txt --from 20160104
+.\target\release\sra check
+```
+
+Roughly 5,700 calls against a limit of 10,000 a day; at least 25 minutes. It resumes where it stopped.
+KRX terms allow non-commercial use only and forbid passing the data on. Read them and decide whether your use fits.
+
+### 2. Foreign and institution flow (Toss)
+
+```powershell
+.\target\release\sra fetch-flow --creds ..\config\creds.csv --from 20230102
+```
+
+This PC's public IP must be on the Toss allowlist. Run it while the Python bot is off: both use the same key and rate limits.
+How far back Toss keeps flow is not documented; `check` shows what arrived.
+
+### 3. Look for an edge
+
+```powershell
+.\target\release\sra scan                              # 14 factors x 3 holding periods x 2 directions
+.\target\release\sra backtest --signal bot             # the Python bot's rules, honestly simulated
+.\target\release\sra backtest --signal ret5:low --hold 5 --stop 0 --take 0 --lock 0
+.\target\release\sra holdout  --signal ...             # only after `backtest` passes, and only once
+```
+
+## How an idea is judged
+
+- The last 30% of history is locked. `holdout` opens it once per strategy.
+- Every idea tried goes in `data\ledger.csv`. More ideas means a higher bar for the next one.
+- To pass, a strategy must: make money after costs, have 100+ trades, reach t >= 3, keep a deflated Sharpe of 0.95,
+  beat an equal-weight universe, survive doubled costs, and be positive in both halves.
+- Costs: 0.015% commission per side, 0.20% sell tax, one tick of slippage per side. The 2026 tax is applied to all years.
+
+## What changed from the Python backtester
+
+| | Python | Rust |
+|---|---|---|
+| Universe | today's popular names, applied to the past | rebuilt daily; includes delisted names |
+| Stop on the entry day | not checked | checked |
+| Gap through the stop | filled at the stop price | filled at the open |
+| Splits and mergers | whatever the feed adjusts | adjusted from KRX base prices |
+| Halts and limit-up opens | bought normally | cannot be bought |
+| Accepting a change | beats the baseline, even if both lose | must pass every check above |
+
+`tools\parity.py` runs the original engine and an exact Rust port of it on the same data and compares every trade:
+`python tools\parity.py .. target\release\sra.exe` (needs the Python package's dependencies and numpy).
+
+## Known limits
+
+- Daily bars. When the stop and target both trade in one day, the stop is assumed to come first.
+- Delisted positions are assumed to lose 50%.
+- Fills assume your size does not move the price.
+- Same-day flow is provisional until the evening. Compute signals after about 18:00 KST, not at 15:45.

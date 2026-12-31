@@ -21,6 +21,8 @@ data/*.sqlite
 data/*.db
 data/kill_switch.json
 logs/
+# Console logs hold orders and balances, and Telegram request URLs include the bot token.
+*.log
 *.parquet
 
 # IDE
