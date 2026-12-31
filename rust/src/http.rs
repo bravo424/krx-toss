@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 pub struct Http { gap: Duration, last: Option<Instant> }
 
-fn quote(s: &str) -> Res<String> {
+pub(crate) fn quote(s: &str) -> Res<String> {
     if s.chars().any(|c| c.is_control()) { return Err("control character in request".into()); }
     Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
 }
@@ -21,6 +21,17 @@ pub fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+/// Run curl with its whole configuration on stdin and return what it printed.
+pub(crate) fn run_curl(cfg: &str) -> Res<String> {
+    // `-q` first: ignore any personal curl config.
+    let mut ch = Command::new("curl").args(["-q", "-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("cannot start curl: {e}"))?;
+    ch.stdin.take().unwrap().write_all(cfg.as_bytes()).map_err(|e| e.to_string())?;
+    let o = ch.wait_with_output().map_err(|e| e.to_string())?;
+    if !o.status.success() { return Err(format!("curl: {}", String::from_utf8_lossy(&o.stderr).trim())); }
+    String::from_utf8(o.stdout).map_err(|_| "response is not UTF-8".into())
+}
+
 impl Http {
     pub fn new(per_second: f64) -> Http { Http { gap: Duration::from_secs_f64(1.0 / per_second), last: None } }
 
@@ -31,14 +42,8 @@ impl Http {
         let mut cfg = format!("url = {}\n", quote(url)?);
         for (k, v) in headers { cfg += &format!("header = {}\n", quote(&format!("{k}: {v}"))?); }
         if let Some(f) = form { cfg += &format!("data = {}\n", quote(f)?); }
-        // `-q` first: ignore any personal curl config.
-        let mut ch = Command::new("curl").args(["-q", "-sS", "--max-time", "60", "-w", "\n%{http_code}", "-K", "-"])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-            .map_err(|e| format!("cannot start curl: {e}"))?;
-        ch.stdin.take().unwrap().write_all(cfg.as_bytes()).map_err(|e| e.to_string())?;
-        let o = ch.wait_with_output().map_err(|e| e.to_string())?;
-        if !o.status.success() { return Err(format!("curl: {}", String::from_utf8_lossy(&o.stderr).trim())); }
-        let s = String::from_utf8(o.stdout).map_err(|_| "response is not UTF-8")?;
+        cfg += "silent\nshow-error\nmax-time = 60\nwrite-out = \"\\n%{http_code}\"\n";
+        let s = run_curl(&cfg)?;
         let (body, code) = s.rsplit_once('\n').ok_or("no status from curl")?;
         Ok((code.trim().parse().map_err(|_| "bad status")?, body.to_string()))
     }

@@ -1,4 +1,4 @@
-use sra_krx::{date, engine, factors, krx, ledger::Ledger, legacy, market::Costs, panel::{Panel, Universe}, paper, pnl, report, risk, stats, synth, toss, Res};
+use sra_krx::{date, digest, engine, factors, krx, ledger::Ledger, legacy, market::Costs, notify::Notify, panel::{Panel, Universe}, paper, pnl, report, risk, stats, synth, toss, Res};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,8 @@ const HELP: &str = "sra - KRX research core (contains no order-sending code)
   pnl        --db F [--out report.html]                                 profit report from your trade records
   paper      --signal S --creds F [--capital N] [--rehearsal]           one day of paper trading (08:30-15:30 KST)
   paper-cash --amount N                                                add (or with -N remove) paper money
+  mail       --db F --creds F [--notify F] [--period daily]            e-mail the reports due after today's close
+  notify-test [--notify F]                                             send a test alert and a test e-mail
   demo                                                                  prove the lab on fake markets
   parity     --dir D                                                    old Python engine, exact port
 
@@ -26,7 +28,7 @@ impl Args {
     fn parse() -> Res<Args> {
         let mut it = std::env::args().skip(1);
         let cmd = it.next().unwrap_or_else(|| "help".into());
-        let known = ["key-file", "from", "to", "max-calls", "creds", "refresh", "signal", "stop", "take", "lock", "hold", "max-pos", "pos-pct", "data", "universe", "dir", "base", "db", "out", "capital", "rehearsal", "amount"];
+        let known = ["key-file", "from", "to", "max-calls", "creds", "refresh", "signal", "stop", "take", "lock", "hold", "max-pos", "pos-pct", "data", "universe", "dir", "base", "db", "out", "capital", "rehearsal", "amount", "notify", "period"];
         let mut f = HashMap::new();
         while let Some(a) = it.next() {
             let k = a.strip_prefix("--").ok_or(format!("unexpected argument '{a}'"))?.to_string();
@@ -121,7 +123,12 @@ fn strategy(a: &Args, holdout: bool) -> Res<()> {
     report(&o, &bench);
     if holdout {
         let ok = o.total() > 0.0 && stats::nw_t(&o.daily, 5) > 1.65;
-        if ok { led.add("approved", &[(id, 0.0)])?; }
+        if ok {
+            let x: Vec<f64> = o.trades.iter().map(|t| t.net).collect();
+            led.add("approved", &[(id.clone(), 0.0)])?;
+            led.add("expect-mean", &[(id.clone(), stats::mean(&x))])?;
+            led.add("expect-sd", &[(id, stats::sd(&x))])?;
+        }
         println!("  => {}", if ok { "HOLDS UP: approved for paper trading" } else { "FAILED out of sample: discard it" });
         return Ok(());
     }
@@ -195,7 +202,10 @@ fn latest_krx(dir: &Path) -> Option<(u32, BTreeMap<String, report::Mark>)> {
     }).collect()))
 }
 
-fn pnl_report(a: &Args) -> Res<()> {
+struct RealAccount { book: pnl::Book, exact: bool, checks: Vec<report::Check>, marks: BTreeMap<String, report::Mark>, note: String, mismatch: Option<String> }
+
+fn real_account(a: &Args) -> Res<RealAccount> {
+    let mut mismatch = None;
     let dir = a.data().join("pnl");
     let bot = pnl::read_blotter(Path::new(a.req("db")?))?;
     let broker = pnl::read_broker(&dir)?;
@@ -242,7 +252,7 @@ fn pnl_report(a: &Args) -> Res<()> {
         Some(h) => {
             let real: BTreeMap<String, i64> = h.iter().map(|(k, v)| (k.clone(), v.qty)).collect();
             let d = compare(&real);
-            if d.is_empty() { add(true, format!("Trade history matches your Toss holdings ({} stocks).", real.len())); } else { add(false, format!("Trade history and Toss holdings differ: {}.", d.join(", "))); }
+            if d.is_empty() { add(true, format!("Trade history matches your Toss holdings ({} stocks).", real.len())); } else { mismatch = Some(d.join(", ")); add(false, format!("Trade history and Toss holdings differ: {}.", d.join(", "))); }
             let d: Vec<String> = bot.positions.iter().filter(|(c, q)| real.get(*c) != Some(q)).map(|(c, q)| format!("{c} (bot {q}, Toss {})", real.get(c).unwrap_or(&0))).collect();
             if !d.is_empty() { add(false, format!("The bot's position list is out of date: {}.", d.join(", "))); }
             let d: Vec<String> = h.iter().filter(|(c, _)| !bot.positions.contains_key(*c)).map(|(c, x)| format!("{} {c} ({} shares)", x.name, x.qty)).collect();
@@ -261,6 +271,12 @@ fn pnl_report(a: &Args) -> Res<()> {
     let mut marks = krx.map(|k| k.1).unwrap_or_default();
     for (c, h) in holdings.iter().flatten() { marks.insert(c.clone(), report::Mark { name: h.name.clone(), last: Some(h.last) }); }
 
+    Ok(RealAccount { book, exact, checks, marks, note, mismatch })
+}
+
+fn pnl_report(a: &Args) -> Res<()> {
+    let RealAccount { book, exact, checks, marks, note, .. } = real_account(a)?;
+    let dir = a.data().join("pnl");
     let input = report::Input { book: &book, marks: &marks, checks: &checks, exact, mark_note: note };
     let s = report::summary(&input);
     let out = a.f.get("out").map_or(dir.join("report.html"), PathBuf::from);
@@ -297,6 +313,9 @@ fn paper_day(a: &Args) -> Res<()> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (file, trades) = (dir.join("account.txt"), dir.join("trades.csv"));
     let say = |s: &str| { let (d, t) = pnl::kst(now()); println!("{} {t} {s}", date::iso(d)); };
+    let phone = notifier(a)?;
+    let tag = if rehearsal { "[연습]" } else { "[모의]" };
+    let tell = |s: &str| { say(s); phone.alert(&format!("{tag} {s}")); };
 
     let mut toss = toss::Toss::new(Path::new(a.req("creds")?), a.f.get("base").map_or(toss::BASE, String::as_str))?;
     let day = date::today_kst();
@@ -309,17 +328,21 @@ fn paper_day(a: &Args) -> Res<()> {
     let mut acct = match paper::Account::load(&file)? {
         Some(x) if x.id != id => return Err(format!("{} belongs to another strategy ({}). Move that folder away to start a new one.", dir.display(), x.id)),
         Some(x) => x,
-        None => paper::Account::new(&id, a.req("capital").map_err(|_| "a new paper account needs --capital")?.parse().ok().filter(|c: &f64| *c > 0.0 && c.is_finite()).ok_or("--capital must be a positive number")?),
+        None => {
+            let c: f64 = a.req("capital").map_err(|_| "a new paper account needs --capital")?.parse().ok().filter(|c: &f64| *c > 0.0 && c.is_finite()).ok_or("--capital must be a positive number")?;
+            std::fs::write(dir.join("capital.txt"), c.to_string()).map_err(|e| e.to_string())?;
+            paper::Account::new(&id, c)
+        }
     };
     let p = load(a)?;
     let last = p.dates.len() - 1;
     let fresh = p.dates[last] == s.previous;
-    if !fresh { say(&format!("Price history ends {}, but the last session was {}. No buying today; existing positions are still managed.", date::iso(p.dates[last]), date::iso(s.previous))); }
+    if !fresh { tell(&format!("Price history ends {}, but the last session was {}. No buying today; existing positions are still managed.", date::iso(p.dates[last]), date::iso(s.previous))); }
     acct.start_day(day, &p);
     let closes: BTreeMap<String, f64> = p.series.iter().filter_map(|x| Some((x.code.clone(), x.at(last)?.c as f64))).collect();
     let picks: Vec<(String, f64)> = if fresh { sig.pick(&p, &p.universe(last, &uni), last).into_iter().take(40).map(|k| (p.series[k].code.clone(), closes[&p.series[k].code])).collect() } else { vec![] };
     acct.save(&file)?;
-    say(&format!("Ready: {} held, {} candidates, account {}.", acct.pos.len(), picks.len(), report::won(acct.equity()).trim_start_matches('+')));
+    tell(&format!("Ready: {} held, {} candidates, account {}.", acct.pos.len(), picks.len(), report::won(acct.equity()).trim_start_matches('+')));
 
     let (limits, costs) = (risk::Limits::default(), Costs::Y2026);
     let desk = paper::Desk { rules: &r, limits: &limits, costs: &costs, at_level: false };
@@ -333,27 +356,28 @@ fn paper_day(a: &Args) -> Res<()> {
             match toss.prices(&want) {
                 Err(e) => {
                     failures += 1;
-                    if failures == 1 || failures % 20 == 0 { say(&format!("No prices ({failures} in a row): {e}. Stops are not being watched.")); }
+                    if failures == 1 { say(&format!("No prices: {e}")); }
+                    if failures == 4 || failures % 40 == 0 { tell(&format!("No prices ({failures} in a row): {e}. Stops are not being watched.")); }
                 }
                 Ok(v) => {
-                    if failures > 0 { say("Prices are back."); }
+                    if failures >= 4 { tell("Prices are back."); }
                     failures = 0;
                     let got = v.into_iter().filter(|x| x.2.map_or(true, |t| t >= s.open)).map(|x| (x.0, x.1)).collect();
                     let (px, odd) = paper::plausible(got, &closes);
-                    for c in odd { if warned.insert(c.clone()) { say(&format!("{c}: price is more than 30% from yesterday's close. Possible split; leaving it alone.")); } }
+                    for c in odd { if warned.insert(c.clone()) { tell(&format!("{c}: price is more than 30% from yesterday's close. Possible split; leaving it alone.")); } }
                     let before = acct.pos.len();
                     let was_open = acct.opened;
                     let (mut done, _) = acct.open(&px, &picks, &p, &desk);
-                    if !was_open { say(&format!("Opening trades: sold {}, bought {}.", done.len(), acct.pos.len() + done.len() - before)); }
+                    if !was_open { tell(&format!("Opening trades: sold {}, bought {}.", done.len(), acct.pos.len() + done.len() - before)); }
                     let (more, m) = acct.tick(&px, &desk);
                     done.extend(more);
-                    for c in &done { paper::append(&trades, &paper::describe(c))?; say(&format!("Sold {} ({}): {}", c.code, c.why, report::won(c.net))); }
+                    for c in &done { paper::append(&trades, &paper::describe(c))?; tell(&format!("Sold {} ({}): {}", c.code, c.why, report::won(c.net))); }
                     if mode != Some(m) {
                         match m {
                             risk::Mode::Normal => {}
-                            risk::Mode::Half => say("Account is 5% below its high: new positions are halved."),
-                            risk::Mode::NoBuys => say("Daily loss limit: no buying today or next session."),
-                            risk::Mode::Halted => say("Account is 10% below its high: everything sold, trading is off until you decide otherwise."),
+                            risk::Mode::Half => tell("Account is 5% below its high: new positions are halved."),
+                            risk::Mode::NoBuys => tell("Daily loss limit: no buying today or next session."),
+                            risk::Mode::Halted => tell("Account is 10% below its high: everything sold, trading is off until you decide otherwise."),
                         }
                         mode = Some(m);
                     }
@@ -365,7 +389,80 @@ fn paper_day(a: &Args) -> Res<()> {
     }
     let e = acct.equity();
     paper::append(&dir.join("equity.csv"), &format!("{},{e:.0},{},{:.4}", date::iso(day), acct.pos.len(), acct.guard.drawdown(e)))?;
-    say(&format!("Closed. Paper account ₩{}, {} today, {} held.", report::group(e), report::won(e - acct.guard.day_start), acct.pos.len()));
+    tell(&format!("Closed. Paper account ₩{}, {} today, {} held.", report::group(e), report::won(e - acct.guard.day_start), acct.pos.len()));
+    Ok(())
+}
+
+fn notifier(a: &Args) -> Res<Notify> { Notify::open(Path::new(a.f.get("notify").map_or("config/notify.txt", String::as_str))) }
+
+fn notify_test(a: &Args) -> Res<()> {
+    let n = notifier(a)?;
+    if !n.has_telegram() && !n.has_mail() { return Err("nothing is set up yet. Copy notify.example.txt to config/notify.txt and fill it in.".into()); }
+    let mut bad = false;
+    let mut show = |what: &str, on: bool, r: &dyn Fn() -> Res<()>| match if on { r() } else { println!("{what}: not set up"); return } {
+        Ok(()) => println!("{what}: sent"),
+        Err(e) => { bad = true; println!("{what}: FAILED, {e}") }
+    };
+    show("Telegram", n.has_telegram(), &|| n.telegram("SRA 알림 테스트입니다."));
+    show("E-mail", n.has_mail(), &|| n.mail("[SRA] 이메일 테스트", "<p>SRA 이메일 테스트입니다. 이 메일이 보이면 설정이 끝난 것입니다.</p>", &a.data().join("mail").join("out.eml")));
+    if bad { Err("see above".into()) } else { Ok(()) }
+}
+
+fn paper_state(dir: &Path, led: &Ledger) -> Res<Option<digest::Paper>> {
+    let Some(x) = paper::Account::load(&dir.join("account.txt"))? else { return Ok(None) };
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let mut p = digest::Paper { expect: led.value("expect-mean", &x.id).zip(led.value("expect-sd", &x.id)), halted: x.guard.halted, id: x.id, ..Default::default() };
+    for l in read("equity.csv").lines() {
+        let c: Vec<&str> = l.split(',').collect();
+        if let (4, Some(d)) = (c.len(), date::parse(c[0])) { p.equity.push((d, c[1].parse().unwrap_or(0.0), c[3].parse().unwrap_or(0.0))); }
+    }
+    for l in read("trades.csv").lines() {
+        let c: Vec<&str> = l.split(',').collect();
+        let n = |i: usize| c.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        if let (8, Some(d)) = (c.len(), date::parse(c[0])) { p.trades.push((d, c[1].into(), n(6), n(6) / (n(3) * n(4)).max(1.0), c[7].into())); }
+    }
+    p.capital = read("capital.txt").trim().parse().unwrap_or(p.equity.first().map_or(1.0, |e| e.1));
+    Ok(Some(p))
+}
+
+/// E-mails whatever is due after today's session. Each report goes out once, so it is safe to repeat.
+fn mail(a: &Args) -> Res<()> {
+    let n = notifier(a)?;
+    let mut toss = toss::Toss::new(Path::new(a.req("creds")?), a.f.get("base").map_or(toss::BASE, String::as_str))?;
+    let day = date::today_kst();
+    let forced = match a.f.get("period").map(String::as_str) { None => None, Some("daily") => Some(digest::Kind::Daily), Some("weekly") => Some(digest::Kind::Weekly), Some("monthly") => Some(digest::Kind::Monthly), Some(x) => return Err(format!("unknown period '{x}'")) };
+    let kinds = match (forced, toss.session(day).map_err(|e| { n.alert(&format!("[보고서] 토스에 접속하지 못해 오늘 보고서를 보내지 못했습니다: {e}")); e })?) {
+        (Some(k), _) => vec![k],
+        (None, None) => { println!("Korea is closed today; no report."); return Ok(()) }
+        (None, Some(s)) if now() < s.close => return Err("today's session is not over yet".into()),
+        (None, Some(s)) => digest::due(day, s.next),
+    };
+    // Report on fresh data where possible, but a report with a warning beats no report.
+    if let Err(e) = toss.fetch_trades(&a.data().join("pnl"), a.day("from")?.unwrap_or(20260801)) { println!("Could not refresh trades: {e}"); }
+    let real = real_account(a);
+    if let Err(e) = &real { println!("Real account: {e}"); }
+    let real = real.ok();
+    let led = Ledger::open(&a.data())?;
+    let paper = paper_state(&a.data().join("paper"), &led)?;
+    let sent = a.data().join("mail").join("sent.txt");
+    let done = std::fs::read_to_string(&sent).unwrap_or_default();
+    for k in kinds {
+        let key = format!("{day} {k:?}");
+        if forced.is_none() && done.lines().any(|l| l == key) { println!("{} report already sent.", k.label()); continue; }
+        let since = k.start(day);
+        let of = |kind: &str| led.log.iter().filter(|x| x.0 >= since && x.1 == kind).map(|x| x.2.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let res = digest::Research { total: led.count(), tried: of("trial").len(), passed: of("pass"), holdouts: of("holdout"), approved: of("approved") };
+        let view = real.as_ref().map(|r| digest::Real { book: &r.book, exact: r.exact, marks: &r.marks, mismatch: r.mismatch.clone() });
+        let (title, html) = digest::build(k, day, view.as_ref(), paper.as_ref(), &res);
+        std::fs::create_dir_all(a.data().join("mail")).map_err(|e| e.to_string())?;
+        std::fs::write(a.data().join("mail").join(format!("{day}-{k:?}.html")), format!("<meta charset='utf-8'>{html}")).map_err(|e| e.to_string())?;
+        if let Err(e) = n.mail(&title, &html, &a.data().join("mail").join("out.eml")) {
+            n.alert(&format!("[보고서] {} 이메일을 보내지 못했습니다: {e}", k.label()));
+            return Err(e);
+        }
+        if forced.is_none() { paper::append(&sent, &key)?; }
+        println!("Sent: {title}");
+    }
     Ok(())
 }
 
@@ -417,6 +514,8 @@ fn go() -> Res<()> {
         "pnl" => pnl_report(&a),
         "paper" => paper_day(&a),
         "paper-cash" => paper_cash(&a),
+        "mail" => mail(&a),
+        "notify-test" => notify_test(&a),
         "demo" => { demo(); Ok(()) }
         "parity" => parity(&a),
         "help" | "--help" | "-h" => { println!("{HELP}"); Ok(()) }

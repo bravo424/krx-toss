@@ -1,0 +1,11 @@
+# Copy to config/notify.txt and fill in. config/ is never committed. Leave a value empty to switch it off.
+
+# Telegram alerts. Token from @BotFather; the chat id is telegram.chat_id in the Python bot's settings.
+telegram_token =
+telegram_chat =
+
+# E-mail reports through Gmail. mail_password is a Google app password (https://myaccount.google.com/apppasswords),
+# not your normal password.
+mail_user =
+mail_password =
+mail_to =

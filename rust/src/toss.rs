@@ -135,7 +135,7 @@ impl Toss {
 }
 
 /// One trading day in Korea: open and close as seconds since 1970, and the session before it.
-pub struct Session { pub open: i64, pub close: i64, pub previous: Ymd }
+pub struct Session { pub open: i64, pub close: i64, pub previous: Ymd, pub next: Ymd }
 
 impl Toss {
     /// `None` on weekends and market holidays. Handles late openings such as the first day of the year.
@@ -146,8 +146,8 @@ impl Toss {
         let r = t.get("integrated").get("regularMarket");
         if *r == json::Json::Null { return Ok(None); }
         let at = |k: &str| r.get(k).text().and_then(crate::pnl::parse_ts).ok_or(format!("market calendar has no {k}"));
-        let previous = j.get("previousBusinessDay").get("date").text().and_then(date::parse).ok_or("market calendar has no previous day")?;
-        Ok(Some(Session { open: at("startTime")?, close: at("endTime")?, previous }))
+        let near = |k: &str| j.get(k).get("date").text().and_then(date::parse).ok_or(format!("market calendar has no {k}"));
+        Ok(Some(Session { open: at("startTime")?, close: at("endTime")?, previous: near("previousBusinessDay")?, next: near("nextBusinessDay")? }))
     }
 
     /// Latest prices with the time of the last trade, when Toss gives one.
