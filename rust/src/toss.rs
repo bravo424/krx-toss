@@ -134,6 +134,37 @@ impl Toss {
     }
 }
 
+/// One trading day in Korea: open and close as seconds since 1970, and the session before it.
+pub struct Session { pub open: i64, pub close: i64, pub previous: Ymd }
+
+impl Toss {
+    /// `None` on weekends and market holidays. Handles late openings such as the first day of the year.
+    pub fn session(&mut self, day: Ymd) -> Res<Option<Session>> {
+        let j = self.get(&format!("/api/v1/market-calendar/KR?date={}", date::iso(day)))?;
+        let t = j.get("today");
+        if t.get("date").text().and_then(date::parse) != Some(day) { return Err("market calendar answered for a different day".into()); }
+        let r = t.get("integrated").get("regularMarket");
+        if *r == json::Json::Null { return Ok(None); }
+        let at = |k: &str| r.get(k).text().and_then(crate::pnl::parse_ts).ok_or(format!("market calendar has no {k}"));
+        let previous = j.get("previousBusinessDay").get("date").text().and_then(date::parse).ok_or("market calendar has no previous day")?;
+        Ok(Some(Session { open: at("startTime")?, close: at("endTime")?, previous }))
+    }
+
+    /// Latest prices with the time of the last trade, when Toss gives one.
+    pub fn prices(&mut self, codes: &[String]) -> Res<Vec<(String, f64, Option<i64>)>> {
+        let mut out = vec![];
+        for c in codes.chunks(200) {
+            let j = self.get(&format!("/api/v1/prices?symbols={}", encode(&c.join(","))))?;
+            for r in j.arr() {
+                if let (Some(s), Some(p)) = (r.get("symbol").text(), r.get("lastPrice").num().filter(|p| *p > 0.0)) {
+                    out.push((s.to_string(), p, r.get("timestamp").text().and_then(crate::pnl::parse_ts)));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Download flow for each symbol, skipping files that already exist unless `refresh`.
 pub fn fetch_flow(t: &mut Toss, dir: &Path, syms: &[String], from: Ymd, refresh: bool) -> Res<()> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

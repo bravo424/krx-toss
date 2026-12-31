@@ -3,7 +3,7 @@
 **Everyone**
 - Never read, print or copy anything in `config/` or any `creds*.csv`.
 - Never edit or delete `data/ledger.csv` or `data/holdout_from.txt`. Lost history makes every later result look better than it is.
-- Never loosen the gate, the cost model or the holdout to make something pass. Only the owner changes those.
+- Never loosen the limits in `src/risk.rs`, the gate, the cost model or the holdout to make something pass. Only the owner changes those.
 - No order-sending code in this repository.
 
 **Quant researcher** - finds signals
@@ -18,5 +18,6 @@
 - `legacy.rs` is a frozen reference. Do not improve it.
 
 **Trading operations** - runs what has been approved
+- `--rehearsal` results are never evidence for a strategy.
 - Only strategies that passed `backtest` and `holdout`, on paper first. Going live is always the owner's decision.
 - If broker holdings and local records disagree, stop and report. Do not book a sale to make them match.

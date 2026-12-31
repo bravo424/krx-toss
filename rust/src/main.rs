@@ -1,4 +1,4 @@
-use sra_krx::{date, engine, factors, krx, ledger::Ledger, legacy, market::Costs, panel::{Panel, Universe}, pnl, report, stats, synth, toss, Res};
+use sra_krx::{date, engine, factors, krx, ledger::Ledger, legacy, market::Costs, panel::{Panel, Universe}, paper, pnl, report, risk, stats, synth, toss, Res};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -12,11 +12,13 @@ const HELP: &str = "sra - KRX research core (contains no order-sending code)
   holdout    --signal S [rules]                                         one-time test on unseen data
   fetch-trades --creds F --from YYYYMMDD                                past orders, fees and holdings from Toss
   pnl        --db F [--out report.html]                                 profit report from your trade records
+  paper      --signal S --creds F [--capital N] [--rehearsal]           one day of paper trading (08:30-15:30 KST)
+  paper-cash --amount N                                                add (or with -N remove) paper money
   demo                                                                  prove the lab on fake markets
   parity     --dir D                                                    old Python engine, exact port
 
   signals:  bot | bot-dip | bot-momentum | <factor>:high | <factor>:low
-  rules:    --stop 0.04 --take 0.08 --lock 0.06 --hold 5 --max-pos 12 --pos-pct 0.08   (0 disables stop/take/lock)
+  rules:    --stop 0.04 --take 0.08 --lock 0.06 --hold 5 --max-pos 7 --pos-pct 0.10    (0 disables stop/take/lock)
   common:   --data DIR (default: data)  --universe 200";
 
 struct Args { cmd: String, f: HashMap<String, String> }
@@ -24,12 +26,12 @@ impl Args {
     fn parse() -> Res<Args> {
         let mut it = std::env::args().skip(1);
         let cmd = it.next().unwrap_or_else(|| "help".into());
-        let known = ["key-file", "from", "to", "max-calls", "creds", "refresh", "signal", "stop", "take", "lock", "hold", "max-pos", "pos-pct", "data", "universe", "dir", "base", "db", "out"];
+        let known = ["key-file", "from", "to", "max-calls", "creds", "refresh", "signal", "stop", "take", "lock", "hold", "max-pos", "pos-pct", "data", "universe", "dir", "base", "db", "out", "capital", "rehearsal", "amount"];
         let mut f = HashMap::new();
         while let Some(a) = it.next() {
             let k = a.strip_prefix("--").ok_or(format!("unexpected argument '{a}'"))?.to_string();
             if !known.contains(&k.as_str()) { return Err(format!("unknown option --{k}")); }
-            let v = if k == "refresh" { "1".into() } else { it.next().ok_or(format!("--{k} needs a value"))? };
+            let v = if k == "refresh" || k == "rehearsal" { "1".into() } else { it.next().ok_or(format!("--{k} needs a value"))? };
             f.insert(k, v);
         }
         Ok(Args { cmd, f })
@@ -94,12 +96,16 @@ fn verdict(v: &engine::Verdict) {
     println!("  => {}", if v.pass() { "PASSED" } else { "REJECTED" });
 }
 
+fn strategy_id(name: &str, r: &engine::Rules, uni: &Universe) -> String {
+    format!("bt:{name}|stop{} take{} lock{} hold{} n{} w{} u{}", r.stop, r.take, r.lock, r.hold, r.max_pos, r.pos_pct, uni.size)
+}
+
 fn strategy(a: &Args, holdout: bool) -> Res<()> {
     let name = a.req("signal")?;
     let (sig, r, uni) = (factors::Signal::parse(name)?, a.rules()?, a.universe()?);
     let (p, dir, c) = (load(a)?, a.data(), Costs::Y2026);
     let cut = split(&p, &dir)?;
-    let id = format!("bt:{name}|stop{} take{} lock{} hold{} n{} w{} u{}", r.stop, r.take, r.lock, r.hold, r.max_pos, r.pos_pct, uni.size);
+    let id = strategy_id(name, &r, &uni);
     let mut led = Ledger::open(&dir)?;
     let (from, to) = if holdout {
         if !led.passed(&id) { return Err("this exact strategy has not passed `backtest`; the holdout stays locked".into()); }
@@ -115,7 +121,8 @@ fn strategy(a: &Args, holdout: bool) -> Res<()> {
     report(&o, &bench);
     if holdout {
         let ok = o.total() > 0.0 && stats::nw_t(&o.daily, 5) > 1.65;
-        println!("  => {}", if ok { "HOLDS UP: candidate for paper trading" } else { "FAILED out of sample: discard it" });
+        if ok { led.add("approved", &[(id, 0.0)])?; }
+        println!("  => {}", if ok { "HOLDS UP: approved for paper trading" } else { "FAILED out of sample: discard it" });
         return Ok(());
     }
     let d = engine::run(&p, &uni, &sig, &r, &c.doubled(), from, to);
@@ -274,6 +281,106 @@ fn fetch_trades(a: &Args) -> Res<()> {
     Ok(())
 }
 
+fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
+
+/// Runs one session: prepares at 08:30, trades from the open, watches prices, stops at the close.
+/// Safe to restart at any time; the account is saved after every change.
+fn paper_day(a: &Args) -> Res<()> {
+    let name = a.req("signal")?;
+    let (sig, r, uni) = (factors::Signal::parse(name)?, a.rules()?, a.universe()?);
+    let id = strategy_id(name, &r, &uni);
+    let rehearsal = a.f.contains_key("rehearsal");
+    if !rehearsal && !Ledger::open(&a.data())?.approved(&id) {
+        return Err("this strategy has not passed `holdout`. To try out the machinery anyway, add --rehearsal; its results are not evidence.".into());
+    }
+    let dir = a.data().join(if rehearsal { "rehearsal" } else { "paper" });
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (file, trades) = (dir.join("account.txt"), dir.join("trades.csv"));
+    let say = |s: &str| { let (d, t) = pnl::kst(now()); println!("{} {t} {s}", date::iso(d)); };
+
+    let mut toss = toss::Toss::new(Path::new(a.req("creds")?), a.f.get("base").map_or(toss::BASE, String::as_str))?;
+    let day = date::today_kst();
+    let Some(s) = toss.session(day)? else { say("Korea is closed today."); return Ok(()) };
+    if now() >= s.close { say("Today's session is already over."); return Ok(()); }
+    let start = s.open - 30 * 60;
+    if now() < start { say(&format!("Waiting until {} KST.", pnl::kst(start).1)); }
+    while now() < start { std::thread::sleep(std::time::Duration::from_secs(5)); }
+
+    let mut acct = match paper::Account::load(&file)? {
+        Some(x) if x.id != id => return Err(format!("{} belongs to another strategy ({}). Move that folder away to start a new one.", dir.display(), x.id)),
+        Some(x) => x,
+        None => paper::Account::new(&id, a.req("capital").map_err(|_| "a new paper account needs --capital")?.parse().ok().filter(|c: &f64| *c > 0.0 && c.is_finite()).ok_or("--capital must be a positive number")?),
+    };
+    let p = load(a)?;
+    let last = p.dates.len() - 1;
+    let fresh = p.dates[last] == s.previous;
+    if !fresh { say(&format!("Price history ends {}, but the last session was {}. No buying today; existing positions are still managed.", date::iso(p.dates[last]), date::iso(s.previous))); }
+    acct.start_day(day, &p);
+    let closes: BTreeMap<String, f64> = p.series.iter().filter_map(|x| Some((x.code.clone(), x.at(last)?.c as f64))).collect();
+    let picks: Vec<(String, f64)> = if fresh { sig.pick(&p, &p.universe(last, &uni), last).into_iter().take(40).map(|k| (p.series[k].code.clone(), closes[&p.series[k].code])).collect() } else { vec![] };
+    acct.save(&file)?;
+    say(&format!("Ready: {} held, {} candidates, account {}.", acct.pos.len(), picks.len(), report::won(acct.equity()).trim_start_matches('+')));
+
+    let (limits, costs) = (risk::Limits::default(), Costs::Y2026);
+    let desk = paper::Desk { rules: &r, limits: &limits, costs: &costs, at_level: false };
+    let (mut mode, mut failures, mut warned) = (None, 0u32, BTreeSet::new());
+    // The first minute settles the opening auction, so no price from yesterday can slip in.
+    while now() < s.open + 60 { std::thread::sleep(std::time::Duration::from_secs(1)); }
+    while now() < s.close {
+        let mut want: Vec<String> = acct.pos.iter().map(|q| q.code.clone()).collect();
+        if !acct.opened { want.extend(picks.iter().map(|x| x.0.clone())); want.sort(); want.dedup(); }
+        if !want.is_empty() {
+            match toss.prices(&want) {
+                Err(e) => {
+                    failures += 1;
+                    if failures == 1 || failures % 20 == 0 { say(&format!("No prices ({failures} in a row): {e}. Stops are not being watched.")); }
+                }
+                Ok(v) => {
+                    if failures > 0 { say("Prices are back."); }
+                    failures = 0;
+                    let got = v.into_iter().filter(|x| x.2.map_or(true, |t| t >= s.open)).map(|x| (x.0, x.1)).collect();
+                    let (px, odd) = paper::plausible(got, &closes);
+                    for c in odd { if warned.insert(c.clone()) { say(&format!("{c}: price is more than 30% from yesterday's close. Possible split; leaving it alone.")); } }
+                    let before = acct.pos.len();
+                    let was_open = acct.opened;
+                    let (mut done, _) = acct.open(&px, &picks, &p, &desk);
+                    if !was_open { say(&format!("Opening trades: sold {}, bought {}.", done.len(), acct.pos.len() + done.len() - before)); }
+                    let (more, m) = acct.tick(&px, &desk);
+                    done.extend(more);
+                    for c in &done { paper::append(&trades, &paper::describe(c))?; say(&format!("Sold {} ({}): {}", c.code, c.why, report::won(c.net))); }
+                    if mode != Some(m) {
+                        match m {
+                            risk::Mode::Normal => {}
+                            risk::Mode::Half => say("Account is 5% below its high: new positions are halved."),
+                            risk::Mode::NoBuys => say("Daily loss limit: no buying today or next session."),
+                            risk::Mode::Halted => say("Account is 10% below its high: everything sold, trading is off until you decide otherwise."),
+                        }
+                        mode = Some(m);
+                    }
+                    acct.save(&file)?;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(15).min(std::time::Duration::from_secs((s.close - now()).max(0) as u64)));
+    }
+    let e = acct.equity();
+    paper::append(&dir.join("equity.csv"), &format!("{},{e:.0},{},{:.4}", date::iso(day), acct.pos.len(), acct.guard.drawdown(e)))?;
+    say(&format!("Closed. Paper account ₩{}, {} today, {} held.", report::group(e), report::won(e - acct.guard.day_start), acct.pos.len()));
+    Ok(())
+}
+
+fn paper_cash(a: &Args) -> Res<()> {
+    let file = a.data().join("paper").join("account.txt");
+    let mut x = paper::Account::load(&file)?.ok_or("there is no paper account yet")?;
+    let n: f64 = a.req("amount")?.parse().map_err(|_| "--amount must be a number")?;
+    if !n.is_finite() || x.cash + n < 0.0 { return Err("not enough paper cash".into()); }
+    x.guard.cash_moved(x.equity(), n);
+    x.cash += n;
+    x.save(&file)?;
+    println!("Paper account is now ₩{}.", report::group(x.equity()));
+    Ok(())
+}
+
 fn demo() {
     let (uni, c) = (Universe { size: 120, ..Default::default() }, Costs::Y2026);
     for (label, edge) in [("Fake market with no edge (every result here is luck)", 0.0), ("Fake market with a planted edge: 5-day losers bounce", 0.10)] {
@@ -308,6 +415,8 @@ fn go() -> Res<()> {
         "holdout" => strategy(&a, true),
         "fetch-trades" => fetch_trades(&a),
         "pnl" => pnl_report(&a),
+        "paper" => paper_day(&a),
+        "paper-cash" => paper_cash(&a),
         "demo" => { demo(); Ok(()) }
         "parity" => parity(&a),
         "help" | "--help" | "-h" => { println!("{HELP}"); Ok(()) }
