@@ -19,7 +19,7 @@ pub struct Rules {
     pub delist_haircut: f64,
 }
 impl Default for Rules {
-    fn default() -> Self { Rules { stop: 0.04, take: 0.08, lock: 0.06, hold: 5, max_pos: 12, pos_pct: 0.08, delist_haircut: 0.5 } }
+    fn default() -> Self { Rules { stop: 0.04, take: 0.08, lock: 0.06, hold: 5, max_pos: 7, pos_pct: 0.10, delist_haircut: 0.5 } }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

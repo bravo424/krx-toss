@@ -56,6 +56,29 @@ powershell -ExecutionPolicy Bypass -File update.ps1
 
 Gets the latest code, rebuilds, downloads new Toss trades (and KRX prices once `config\krx_key.txt` exists), then opens the report.
 
+## Paper trading
+
+```powershell
+.\target\release\sra paper --signal S --creds ..\config\creds.csv --capital N
+```
+
+Runs one session: prepares at 08:30 KST, makes its opening trades one minute after the open, checks prices about every
+15 seconds and stops at the close. It uses real prices and pretend orders, skips market holidays, and can be restarted
+at any time. It needs price history up to the previous session; without it, it buys nothing and only manages what it
+holds. Only a strategy that has passed `holdout` can run. `--rehearsal` tries out the machinery with any signal, in a
+separate account whose results are not evidence.
+
+Account limits are fixed in `src/risk.rs`:
+
+| Limit | What happens |
+|---|---|
+| 70% in stocks, 10% in one stock | no larger position is opened |
+| 2% loss in a day | no buying that day or the next session (buying only happens at the open) |
+| 5% below the account's high | new positions are halved |
+| 10% below the account's high | everything is sold and trading stays off until a person decides otherwise |
+
+`sra paper-cash --amount N` adds money without counting it as profit.
+
 ## Profit report
 
 ```powershell

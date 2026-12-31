@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub struct Ledger { path: PathBuf, trials: BTreeMap<String, f64>, passed: Vec<String>, spent: Vec<String> }
+pub struct Ledger { path: PathBuf, trials: BTreeMap<String, f64>, passed: Vec<String>, spent: Vec<String>, approved: Vec<String> }
 
 impl Ledger {
     pub fn open(dir: &Path) -> Res<Ledger> {
-        let mut l = Ledger { path: dir.join("ledger.csv"), trials: BTreeMap::new(), passed: vec![], spent: vec![] };
+        let mut l = Ledger { path: dir.join("ledger.csv"), trials: BTreeMap::new(), passed: vec![], spent: vec![], approved: vec![] };
         let text = match std::fs::read_to_string(&l.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -27,6 +27,7 @@ impl Ledger {
             "trial" => { self.trials.insert(id.into(), sr); }
             "pass" => self.passed.push(id.into()),
             "holdout" => self.spent.push(id.into()),
+            "approved" => self.approved.push(id.into()),
             _ => {}
         }
     }
@@ -44,6 +45,8 @@ impl Ledger {
     pub fn count(&self) -> usize { self.trials.len() }
     pub fn variance(&self) -> f64 { crate::stats::sd(&self.trials.values().copied().collect::<Vec<_>>()).powi(2) }
     pub fn passed(&self, id: &str) -> bool { self.passed.iter().any(|x| x == id) }
+    /// Survived the one-time test on unseen data.
+    pub fn approved(&self, id: &str) -> bool { self.approved.iter().any(|x| x == id) }
     pub fn holdout_spent(&self, id: &str) -> bool { self.spent.iter().any(|x| x == id) }
 }
 
