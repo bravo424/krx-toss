@@ -14,6 +14,7 @@
 
 **Quant developer** - builds the engine and the PnL app
 - `cargo test --release` must pass. Any change to fills or costs needs a test with a hand-worked number.
+- The PnL report is private. Never commit it, publish it or quote its figures in this public repository.
 - `legacy.rs` is a frozen reference. Do not improve it.
 
 **Trading operations** - runs what has been approved

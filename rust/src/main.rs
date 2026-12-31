@@ -1,5 +1,5 @@
-use sra_krx::{date, engine, factors, krx, ledger::Ledger, legacy, market::Costs, panel::{Panel, Universe}, stats, synth, toss, Res};
-use std::collections::{BTreeSet, HashMap};
+use sra_krx::{date, engine, factors, krx, ledger::Ledger, legacy, market::Costs, panel::{Panel, Universe}, pnl, report, stats, synth, toss, Res};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "sra - KRX research core (contains no order-sending code)
@@ -10,6 +10,8 @@ const HELP: &str = "sra - KRX research core (contains no order-sending code)
   scan                                                                  test every factor on the research period
   backtest   --signal S [rules]                                         run one strategy through the gate
   holdout    --signal S [rules]                                         one-time test on unseen data
+  fetch-trades --creds F --from YYYYMMDD                                past orders, fees and holdings from Toss
+  pnl        --db F [--out report.html]                                 profit report from your trade records
   demo                                                                  prove the lab on fake markets
   parity     --dir D                                                    old Python engine, exact port
 
@@ -22,7 +24,7 @@ impl Args {
     fn parse() -> Res<Args> {
         let mut it = std::env::args().skip(1);
         let cmd = it.next().unwrap_or_else(|| "help".into());
-        let known = ["key-file", "from", "to", "max-calls", "creds", "refresh", "signal", "stop", "take", "lock", "hold", "max-pos", "pos-pct", "data", "universe", "dir", "base"];
+        let known = ["key-file", "from", "to", "max-calls", "creds", "refresh", "signal", "stop", "take", "lock", "hold", "max-pos", "pos-pct", "data", "universe", "dir", "base", "db", "out"];
         let mut f = HashMap::new();
         while let Some(a) = it.next() {
             let k = a.strip_prefix("--").ok_or(format!("unexpected argument '{a}'"))?.to_string();
@@ -175,6 +177,87 @@ fn fetch_flow(a: &Args) -> Res<()> {
     toss::fetch_flow(&mut t, &a.data().join("flow"), &want.into_iter().collect::<Vec<_>>(), from, a.f.contains_key("refresh"))
 }
 
+/// Names and latest closes from the newest KRX file, when there is one.
+fn latest_krx(dir: &Path) -> Option<(u32, BTreeMap<String, report::Mark>)> {
+    let (d, p) = std::fs::read_dir(dir).ok()?.filter_map(|e| { let p = e.ok()?.path(); Some((date::parse(p.file_stem()?.to_str()?)?, p)) })
+        .filter(|x| x.1.metadata().is_ok_and(|m| m.len() > 0)).max()?;
+    let text = std::fs::read_to_string(p).ok()?;
+    Some((d, text.lines().filter_map(|l| {
+        let c: Vec<&str> = l.split(',').collect();
+        Some((c.first()?.to_string(), report::Mark { name: c.get(2)?.to_string(), last: c.get(6)?.parse().ok() }))
+    }).collect()))
+}
+
+fn pnl_report(a: &Args) -> Res<()> {
+    let dir = a.data().join("pnl");
+    let bot = pnl::read_blotter(Path::new(a.req("db")?))?;
+    let broker = pnl::read_broker(&dir)?;
+    let mut checks = vec![];
+    let mut add = |ok: bool, text: String| checks.push(report::Check { ok, text });
+
+    let found = pnl::find_merges(&bot.fills);
+    let merges: Vec<pnl::Merge> = found.iter().map(|m| m.1.clone()).collect();
+    let bot_fills: Vec<pnl::Fill> = bot.fills.iter().enumerate().filter(|(i, _)| !found.iter().any(|m| m.0 == *i)).map(|x| x.1.clone()).collect();
+    let (book, exact, holdings) = match broker {
+        Some((mut f, h)) => { pnl::borrow_levels(&mut f, &bot_fills); (pnl::build(&f, &merges, &Costs::Y2026), true, Some(h)) }
+        None => (pnl::build(&bot_fills, &merges, &Costs::Y2026), false, None),
+    };
+    let net: f64 = book.trades.iter().map(|t| t.net()).sum();
+    if (net - bot.recorded).abs() >= 1000.0 { add(false, format!("The bot recorded {} in total; the corrected figure is {}.", report::won(bot.recorded), report::won(net))); }
+    if !bot.practice.is_empty() { add(false, format!("Removed {} practice trade{} the bot had counted as real: {}.", bot.practice.len(), if bot.practice.len() == 1 { "" } else { "s" }, bot.practice.iter().map(|p| p.0.clone()).collect::<Vec<_>>().join(", "))); }
+    for m in &merges { add(false, format!("{}: {} shares became {} around {}. The bot booked that share merger as a sale; it is treated as a merger here.", m.code, m.from, m.to, date::iso(pnl::kst(m.ts).0))); }
+    for (c, q) in &book.unmatched { add(false, format!("{c}: {q} shares were sold with no purchase on record, so they are left out. Fetch trades from an earlier date.")); }
+
+    // Shares implied by the trade history must equal what is actually held.
+    let mut held: BTreeMap<String, i64> = BTreeMap::new();
+    for l in &book.open { *held.entry(l.code.clone()).or_default() += l.qty; }
+    let compare = |real: &BTreeMap<String, i64>| -> Vec<String> {
+        held.keys().chain(real.keys()).collect::<BTreeSet<_>>().into_iter().filter_map(|c| {
+            let (h, r) = (held.get(c).copied().unwrap_or(0), real.get(c).copied().unwrap_or(0));
+            (h != r).then(|| format!("{c} ({h} by history, {r} held)"))
+        }).collect()
+    };
+    match &holdings {
+        Some(h) => {
+            let real: BTreeMap<String, i64> = h.iter().map(|(k, v)| (k.clone(), v.qty)).collect();
+            let d = compare(&real);
+            if d.is_empty() { add(true, format!("Trade history matches your Toss holdings ({} stocks).", real.len())); } else { add(false, format!("Trade history and Toss holdings differ: {}.", d.join(", "))); }
+            let d: Vec<String> = bot.positions.iter().filter(|(c, q)| real.get(*c) != Some(q)).map(|(c, q)| format!("{c} (bot {q}, Toss {})", real.get(c).unwrap_or(&0))).collect();
+            if !d.is_empty() { add(false, format!("The bot's position list is out of date: {}.", d.join(", "))); }
+        }
+        None => {
+            let d = compare(&bot.positions);
+            if d.is_empty() { add(true, format!("Trade history matches the bot's {} open positions.", bot.positions.len())); } else { add(false, format!("Trade history and the bot's positions differ: {}.", d.join(", "))); }
+            add(false, "Not compared with Toss yet. Run fetch-trades for real prices, fees and holdings.".into());
+        }
+    }
+
+    let krx = latest_krx(&a.data().join("krx"));
+    let mut note = if holdings.is_some() { "Last prices from Toss when trades were fetched".into() } else if let Some((d, _)) = &krx { format!("Last prices are the KRX close on {}", date::iso(*d)) } else { "No current prices yet, so open profit is not shown".to_string() };
+    if merges.iter().any(|m| book.open.iter().any(|l| l.code == m.code)) { note += ". Merged holdings are shown on the new share count"; }
+    let mut marks = krx.map(|k| k.1).unwrap_or_default();
+    for (c, h) in holdings.iter().flatten() { marks.insert(c.clone(), report::Mark { name: h.name.clone(), last: Some(h.last) }); }
+
+    let input = report::Input { book: &book, marks: &marks, checks: &checks, exact, mark_note: note };
+    let s = report::summary(&input);
+    let out = a.f.get("out").map_or(dir.join("report.html"), PathBuf::from);
+    if let Some(d) = out.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+    std::fs::write(&out, report::html(&input)).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!("{} net from {} closed trades ({:.0}% made money), {:+.2}% on average{}", report::won(s.net), s.trades, s.wins as f64 / s.trades.max(1) as f64 * 100.0, s.mean_pct * 100.0, if exact { "" } else { "  [estimate]" });
+    println!("{} before costs, {} in fees and tax. {} positions open.", report::won(s.gross), report::group(s.cost), book.open.len());
+    for c in input.checks { println!("  [{}] {}", if c.ok { "ok" } else { "review" }, c.text); }
+    println!("Report: {}", out.display());
+    Ok(())
+}
+
+fn fetch_trades(a: &Args) -> Res<()> {
+    let from = a.day("from")?.ok_or("--from is required")?;
+    let mut t = toss::Toss::new(Path::new(a.req("creds")?), a.f.get("base").map_or(toss::BASE, String::as_str))?;
+    let (o, h) = t.fetch_trades(&a.data().join("pnl"), from)?;
+    println!("Saved {o} filled orders since {} and {h} holdings.", date::iso(from));
+    Ok(())
+}
+
 fn demo() {
     let (uni, c) = (Universe { size: 120, ..Default::default() }, Costs::Y2026);
     for (label, edge) in [("Fake market with no edge (every result here is luck)", 0.0), ("Fake market with a planted edge: 5-day losers bounce", 0.10)] {
@@ -207,6 +290,8 @@ fn go() -> Res<()> {
         "scan" => scan(&a),
         "backtest" => strategy(&a, false),
         "holdout" => strategy(&a, true),
+        "fetch-trades" => fetch_trades(&a),
+        "pnl" => pnl_report(&a),
         "demo" => { demo(); Ok(()) }
         "parity" => parity(&a),
         "help" | "--help" | "-h" => { println!("{HELP}"); Ok(()) }

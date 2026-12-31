@@ -1,4 +1,5 @@
-//! Read-only Toss Securities client: investor flow. It has no account or order calls.
+//! Read-only Toss Securities client: investor flow, past orders and holdings.
+//! Every request except the login is a GET, so nothing here can place, change or cancel an order.
 use crate::date::{self, Ymd};
 use crate::http::{encode, Http};
 use crate::json;
@@ -8,7 +9,7 @@ use std::path::Path;
 
 pub const BASE: &str = "https://openapi.tossinvest.com";
 
-pub struct Toss { base: String, id: String, secret: String, token: Option<String>, http: Http }
+pub struct Toss { base: String, id: String, secret: String, token: Option<String>, account: Option<String>, http: Http }
 
 fn unwrap(j: &json::Json) -> &json::Json { if *j.get("result") == json::Json::Null { j } else { j.get("result") } }
 
@@ -21,7 +22,7 @@ impl Toss {
         let f = |n: &str| head.iter().position(|h| *h == n).and_then(|i| row.get(i)).filter(|v| !v.is_empty())
             .map(|v| v.to_string()).ok_or(format!("credentials file has no {n}"));
         // 2 requests a second stays well inside the limits shared with anything else using this key.
-        Ok(Toss { base: base.into(), id: f("client_id")?, secret: f("client_secret")?, token: None, http: Http::new(2.0) })
+        Ok(Toss { base: base.into(), id: f("client_id")?, secret: f("client_secret")?, token: None, account: None, http: Http::new(2.0) })
     }
 
     fn login(&mut self) -> Res<String> {
@@ -39,7 +40,10 @@ impl Toss {
     fn get(&mut self, path: &str) -> Res<json::Json> {
         for attempt in 0..2 {
             let tok = match &self.token { Some(t) => t.clone(), None => self.login()? };
-            let (code, body) = self.http.get(&format!("{}{path}", self.base), &[("Authorization", &format!("Bearer {tok}")), ("Accept", "application/json")])?;
+            let bearer = format!("Bearer {tok}");
+            let mut h = vec![("Authorization", bearer.as_str()), ("Accept", "application/json")];
+            if let Some(a) = &self.account { h.push(("X-Tossinvest-Account", a)); }
+            let (code, body) = self.http.get(&format!("{}{path}", self.base), &h)?;
             match code {
                 200 => return Ok(unwrap(&json::parse(&body)?).clone()),
                 401 if attempt == 0 => self.token = None,
@@ -71,6 +75,56 @@ impl Toss {
             until = next;
         }
         Ok(out.into_iter().map(|(d, (f, i))| (d, f, i)).collect())
+    }
+}
+
+impl Toss {
+    /// Save every filled order since `from` with its real price and fees, plus current holdings.
+    pub fn fetch_trades(&mut self, dir: &Path, from: Ymd) -> Res<(usize, usize)> {
+        let j = self.get("/api/v1/accounts")?;
+        let list = if j.arr().is_empty() { j.get("accounts").arr() } else { j.arr() };
+        let a = list.iter().find(|a| a.get("accountType").text() == Some("BROKERAGE")).or(list.first()).ok_or("Toss returned no account")?;
+        self.account = Some(a.get("accountSeq").text().ok_or("account has no accountSeq")?.to_string());
+
+        let mut rows: BTreeMap<String, String> = BTreeMap::new();
+        // A partly filled order that is still open is only listed under OPEN.
+        for status in ["CLOSED", "OPEN"] {
+            let mut cursor: Option<String> = None;
+            loop {
+                let c = cursor.as_ref().map(|c| format!("&cursor={}", encode(c))).unwrap_or_default();
+                let j = self.get(&format!("/api/v1/orders?status={status}&limit=100&from={}{c}", date::iso(from)))?;
+                let json::Json::Arr(orders) = j.get("orders") else { return Err("order history has no 'orders' list".into()) };
+                for o in orders {
+                    let x = o.get("execution");
+                    let qty = x.get("filledQuantity").num().unwrap_or(0.0);
+                    if qty <= 0.0 || o.get("currency").text().is_some_and(|c| c != "KRW") { continue; }
+                    let t = |k: &str| o.get(k).text().ok_or(format!("order without {k}"));
+                    let px = x.get("averageFilledPrice").num().ok_or("filled order without a price")?;
+                    let ts = x.get("filledAt").text().or(o.get("orderedAt").text()).and_then(crate::pnl::parse_ts).ok_or("filled order without a time")?;
+                    // Leave the cost blank, rather than zero, when Toss has not reported it.
+                    let cost = x.get("commission").num().map(|c| (c + x.get("tax").num().unwrap_or(0.0)).to_string()).unwrap_or_default();
+                    rows.insert(t("orderId")?.into(), format!("{},{},{},{},{px},{cost},{ts}", t("orderId")?.replace(',', ""), t("symbol")?, t("side")?, qty as i64));
+                }
+                let next = j.get("nextCursor").text().map(str::to_string);
+                let more = *j.get("hasNext") == json::Json::Bool(true);
+                if status == "OPEN" || (next.is_none() && !more) { break; }
+                if next.is_none() || next == cursor { return Err("order history stopped before the last page; nothing was saved".into()); }
+                if !more && *j.get("hasNext") != json::Json::Null { break; }
+                cursor = next;
+            }
+        }
+        let j = self.get("/api/v1/holdings")?;
+        let json::Json::Arr(items) = j.get("items") else { return Err("holdings has no 'items' list".into()) };
+        let hold: Vec<String> = items.iter().filter(|i| i.get("currency").text().map_or(true, |c| c == "KRW")).filter_map(|i| {
+            let n = |k: &str| i.get(k).num();
+            Some(format!("{},{},{},{},{}", i.get("symbol").text()?, i.get("name").text().unwrap_or("").replace(',', " "), n("quantity")? as i64, n("averagePurchasePrice")?, n("lastPrice")?))
+        }).collect();
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        for (name, text) in [("toss_orders.csv", rows.values().cloned().collect::<Vec<_>>().join("\n")), ("toss_holdings.csv", hold.join("\n"))] {
+            let tmp = dir.join(format!("{name}.tmp"));
+            std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, dir.join(name))).map_err(|e| e.to_string())?;
+        }
+        Ok((rows.len(), hold.len()))
     }
 }
 
